@@ -1,0 +1,10 @@
+[project]
+name = "freuid"
+version = "0.1.0"
+description = "Add your description here"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "kaggle>=2.2.3",
+    "kagglehub>=1.0.2",
+]
