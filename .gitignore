@@ -1,2 +1,38 @@
+# Local secrets and credentials.
 .env
-the-freuid-challenge-2026-ijcai-ecai.zip 
+.env.*
+!.env.example
+.kaggle/
+kaggle.json
+*.pem
+*.key
+*.p8
+*.p12
+id_*
+*.pub
+
+# Local Python environment and caches.
+.venv/
+__pycache__/
+*.py[cod]
+
+# Competition data and local outputs.
+the-freuid-challenge-2026-ijcai-ecai.zip
+the-freuid-challenge-2026-ijcai-ecai/
+data/
+submissions/
+demo/
+demo-captures/
+
+# Training artifacts.
+checkpoints/
+models/
+runs/
+wandb/
+mlruns/
+lightning_logs/
+*.ckpt
+*.pt
+*.pth
+*.onnx
+*.safetensors
