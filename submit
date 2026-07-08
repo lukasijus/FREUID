@@ -3,4 +3,7 @@ set -euo pipefail
 
 export PATH="$HOME/.local/bin:$PATH"
 SUBMIT_PYTHON="${SUBMIT_PYTHON:-3.12}"
+export UV_PROJECT_ENVIRONMENT="${SUBMIT_VENV:-.venv-submit}"
+unset UV_NO_SYNC
+unset VIRTUAL_ENV
 uv run --python "$SUBMIT_PYTHON" --extra submit python scripts/submit.py "$@"

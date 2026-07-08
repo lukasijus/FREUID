@@ -35,6 +35,7 @@ Commands:
   run <cmd...>   Run a command on the Jetson
   sync-code      Rsync repo code to the Jetson without local datasets/outputs
   sync-data      Rsync Kaggle archive to the Jetson and extract it there
+  sync-results   Pull runs/ and submissions/ artifacts back from the Jetson
 
 One-time Jetson setup:
   mkdir -p ~/.ssh
@@ -133,6 +134,18 @@ else:
     sentinel.write_text('ok\n', encoding='utf-8')
     print(f'extracted {archive} to {out_dir}')
 PY"
+    ;;
+  sync-results)
+    ensure_key
+    mkdir -p runs submissions
+    rsync -ah --partial --info=progress2 \
+      -e "ssh -i $JETSON_KEY -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new" \
+      "$(target):$JETSON_REMOTE_DIR/runs/" \
+      runs/
+    rsync -ah --partial --info=progress2 \
+      -e "ssh -i $JETSON_KEY -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new" \
+      "$(target):$JETSON_REMOTE_DIR/submissions/" \
+      submissions/
     ;;
   -h|--help|help|"")
     usage

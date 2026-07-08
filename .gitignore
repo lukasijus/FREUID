@@ -13,6 +13,7 @@ id_*
 
 # Local Python environment and caches.
 .venv/
+.venv-submit/
 __pycache__/
 *.py[cod]
 

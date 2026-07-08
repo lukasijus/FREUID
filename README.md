@@ -168,3 +168,36 @@ If the board image needs a different wheel, override `JETPACK_INDEX` and
 Do not install PyPI `torchvision` or `timm` into this env for now. The available
 aarch64 torchvision wheel is not compatible with NVIDIA's Jetson PyTorch wheel
 on this board and can replace or break CUDA-enabled Torch.
+
+## Jetson overnight Torch run
+
+The Jetson workflow uses raw PyTorch only, avoiding `torchvision` and `timm`.
+The default overnight model is an EfficientNet/MobileNet-style document
+classifier with depthwise blocks, squeeze-excitation, aspect-ratio-preserving
+image padding, mild document-safe augmentation, label smoothing, and AMP.
+After syncing code and activating the Jetson `.venv`, start the controlled
+overnight queue:
+
+```bash
+cd /home/luke/FREUID
+source .venv/bin/activate
+bash scripts/run_overnight_jetson.sh
+```
+
+The runner writes `runs/overnight_<timestamp>/`, logs system info, runs smoke,
+small, medium, and full configs sequentially, retries CUDA/RAM OOM runs at
+batch size 4, and writes candidate CSVs under `submissions/`.
+
+Monitor progress with:
+
+```bash
+tail -f runs/overnight_*/current.log
+htop
+tegrastats
+```
+
+Pull Jetson artifacts back to another machine with:
+
+```bash
+scripts/jetson_connect.sh sync-results
+```
