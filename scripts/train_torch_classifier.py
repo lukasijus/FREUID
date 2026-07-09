@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import logging
+import os
 import random
 import sys
 import time
@@ -10,27 +12,45 @@ from collections import Counter
 from pathlib import Path
 from typing import Any
 
+import io
+
 import numpy as np
 import torch
-from PIL import Image, ImageEnhance, ImageOps
+from PIL import Image, ImageEnhance, ImageFilter, ImageOps
 from sklearn.metrics import accuracy_score, f1_score, precision_score, recall_score
 from sklearn.model_selection import train_test_split
 from torch import nn
 from torch.utils.data import DataLoader, Dataset
 
-from freuid_common import (
-    COMPETITION_DIR,
-    group_counts,
-    label_group_key,
-    per_group_accuracy,
-    public_test_image_map,
-    read_csv,
-    resolve_image_path,
-    write_csv,
-    write_json,
-)
+try:
+    from freuid_common import (
+        COMPETITION_DIR,
+        group_counts,
+        label_group_key,
+        per_group_accuracy,
+        public_test_image_map,
+        read_csv,
+        resolve_image_path,
+        write_csv,
+        write_json,
+    )
+except ModuleNotFoundError:
+    from scripts.freuid_common import (
+        COMPETITION_DIR,
+        group_counts,
+        label_group_key,
+        per_group_accuracy,
+        public_test_image_map,
+        read_csv,
+        resolve_image_path,
+        write_csv,
+        write_json,
+    )
 
 OOM_EXIT_CODE = 88
+
+IMAGENET_MEAN = np.array([0.485, 0.456, 0.406], dtype=np.float32)
+IMAGENET_STD = np.array([0.229, 0.224, 0.225], dtype=np.float32)
 
 
 def parse_args() -> argparse.Namespace:
@@ -48,18 +68,70 @@ def parse_args() -> argparse.Namespace:
     train.add_argument("--epochs", type=int, default=3)
     train.add_argument("--limit", type=int, default=None)
     train.add_argument("--val-size", type=float, default=0.2)
+    train.add_argument(
+        "--holdout-type",
+        default=None,
+        help="Use one document type as validation, e.g. EGYPT/DL.",
+    )
     train.add_argument("--seed", type=int, default=42)
     train.add_argument("--lr", type=float, default=3e-4)
     train.add_argument("--weight-decay", type=float, default=1e-4)
     train.add_argument("--channels", type=int, default=32)
     train.add_argument(
         "--model",
-        choices=["small_cnn", "efficient_document"],
+        choices=[
+            "small_cnn",
+            "efficient_document",
+            "torchvision_efficientnet_b0",
+            "torchvision_convnext_tiny",
+            "timm_tf_efficientnet_b0",
+        ],
         default="efficient_document",
     )
+    train.add_argument("--pretrained", action=argparse.BooleanOptionalAction, default=False)
     train.add_argument("--label-smoothing", type=float, default=0.05)
     train.add_argument("--augment", action=argparse.BooleanOptionalAction, default=True)
+    train.add_argument(
+        "--select-metric",
+        choices=["freuid", "f1"],
+        default="freuid",
+        help="Metric used to choose best.pt.",
+    )
     train.add_argument("--amp", action=argparse.BooleanOptionalAction, default=True)
+    train.add_argument(
+        "--normalize",
+        choices=["simple", "imagenet"],
+        default="simple",
+        help="Pixel normalization; use imagenet with pretrained torchvision/timm weights.",
+    )
+    train.add_argument(
+        "--cache-dir",
+        type=Path,
+        default=None,
+        help="Directory for lazily built resized-image cache (PNG, max side --cache-size).",
+    )
+    train.add_argument("--cache-size", type=int, default=256)
+    train.add_argument(
+        "--view",
+        choices=["global", "patch"],
+        default="global",
+        help="global: pad+resize whole image; patch: native-resolution crops "
+        "(random crop for training, corners+center average for validation).",
+    )
+    train.add_argument(
+        "--pseudo-attacks",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Convert genuine training images into synthetic manipulations "
+        "(copy-move, self-splice, local recompression) with soft blending, so the "
+        "model learns tool-invariant inconsistency detection.",
+    )
+    train.add_argument(
+        "--pseudo-prob",
+        type=float,
+        default=0.3,
+        help="Probability that a genuine training image becomes a pseudo-attack.",
+    )
 
     predict = subparsers.add_parser("predict", help="Generate a Kaggle submission.")
     predict.add_argument("--data-dir", type=Path, default=COMPETITION_DIR)
@@ -69,6 +141,14 @@ def parse_args() -> argparse.Namespace:
     predict.add_argument("--batch-size", type=int, default=32)
     predict.add_argument("--workers", type=int, default=2)
     predict.add_argument("--dummy-label", choices=["0", "1"], default="0")
+    predict.add_argument(
+        "--score-output",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Write continuous attack scores to the submission label column.",
+    )
+    predict.add_argument("--cache-dir", type=Path, default=None)
+    predict.add_argument("--cache-size", type=int, default=256)
 
     return parser.parse_args()
 
@@ -113,6 +193,12 @@ class FreuidDataset(Dataset[tuple[torch.Tensor, torch.Tensor] | tuple[torch.Tens
         has_labels: bool,
         resolved_paths: dict[str, Path] | None = None,
         augment: bool = False,
+        normalize: str = "simple",
+        cache_dir: Path | None = None,
+        cache_size: int = 256,
+        view: str = "global",
+        pseudo_attacks: bool = False,
+        pseudo_prob: float = 0.3,
     ) -> None:
         self.rows = rows
         self.data_dir = data_dir
@@ -120,39 +206,255 @@ class FreuidDataset(Dataset[tuple[torch.Tensor, torch.Tensor] | tuple[torch.Tens
         self.has_labels = has_labels
         self.resolved_paths = resolved_paths or {}
         self.augment = augment
+        self.normalize = normalize
+        self.cache_dir = cache_dir if view == "global" else None
+        self.cache_size = cache_size
+        self.view = view
+        self.n_views = 5 if view == "patch_grid" else 1
+        self.pseudo_attacks = pseudo_attacks
+        self.pseudo_prob = pseudo_prob
 
-    def __len__(self) -> int:
-        return len(self.rows)
-
-    def __getitem__(self, idx: int) -> tuple[torch.Tensor, torch.Tensor] | tuple[torch.Tensor, str]:
-        row = self.rows[idx]
+    def resolve(self, row: dict[str, str]) -> Path:
         path = self.resolved_paths.get(row["id"])
         if path is None:
             path = resolve_image_path(self.data_dir, row["image_path"])
+        return path
 
-        image = load_image_tensor(path, self.image_size, self.augment)
+    def __len__(self) -> int:
+        return len(self.rows) * self.n_views
+
+    def __getitem__(self, idx: int) -> tuple[torch.Tensor, torch.Tensor] | tuple[torch.Tensor, str]:
+        row_idx, view_idx = divmod(idx, self.n_views)
+        row = self.rows[row_idx]
+        path = self.resolve(row)
+
+        label = int(row["label"]) if self.has_labels else -1
+        pre_transform = None
+        if (
+            self.pseudo_attacks
+            and label == 0
+            and random.random() < self.pseudo_prob
+        ):
+            pre_transform = make_pseudo_attack
+            label = 1
+
+        if self.view == "global":
+            image = load_image_tensor(
+                path,
+                self.image_size,
+                self.augment,
+                normalize=self.normalize,
+                cache_dir=self.cache_dir,
+                cache_size=self.cache_size,
+                pre_transform=pre_transform,
+            )
+        else:
+            image = load_patch_tensor(
+                path,
+                self.image_size,
+                self.view,
+                view_idx,
+                self.augment,
+                self.normalize,
+                pre_transform=pre_transform,
+            )
+
+        if self.view == "patch_grid":
+            return image, torch.tensor(row_idx, dtype=torch.long)
         if self.has_labels:
-            return image, torch.tensor(int(row["label"]), dtype=torch.long)
+            return image, torch.tensor(label, dtype=torch.long)
         return image, row["id"]
 
 
-def load_image_tensor(path: Path, image_size: int, augment: bool) -> torch.Tensor:
+def cached_image_path(path: Path, cache_dir: Path, cache_size: int) -> Path:
+    digest = hashlib.sha1(str(path.resolve()).encode("utf-8")).hexdigest()
+    return cache_dir / f"{digest}_{cache_size}.png"
+
+
+def open_source_image(path: Path, cache_dir: Path | None, cache_size: int) -> Image.Image:
+    if cache_dir is None:
+        with Image.open(path) as image:
+            return ImageOps.exif_transpose(image).convert("RGB")
+
+    cache_path = cached_image_path(path, cache_dir, cache_size)
+    if cache_path.exists():
+        try:
+            with Image.open(cache_path) as image:
+                return image.convert("RGB")
+        except OSError:
+            cache_path.unlink(missing_ok=True)
+
     with Image.open(path) as image:
         image = ImageOps.exif_transpose(image).convert("RGB")
-        if augment:
-            image = augment_image(image)
-        image = ImageOps.pad(
-            image,
-            (image_size, image_size),
-            method=Image.Resampling.BILINEAR,
-            color=(127, 127, 127),
-            centering=(0.5, 0.5),
+    if max(image.size) > cache_size:
+        scale = cache_size / max(image.size)
+        new_size = (
+            max(1, round(image.width * scale)),
+            max(1, round(image.height * scale)),
         )
-        arr = np.asarray(image, dtype=np.float32) / 255.0
+        image = image.resize(new_size, Image.Resampling.BILINEAR)
 
-    arr = (arr - 0.5) / 0.5
+    cache_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = cache_path.with_suffix(f".tmp{os.getpid()}.png")
+    try:
+        image.save(tmp_path, format="PNG")
+        os.replace(tmp_path, cache_path)
+    except OSError:
+        tmp_path.unlink(missing_ok=True)
+    return image
+
+
+def load_image_tensor(
+    path: Path,
+    image_size: int,
+    augment: bool,
+    normalize: str = "simple",
+    cache_dir: Path | None = None,
+    cache_size: int = 256,
+    pre_transform: Any | None = None,
+) -> torch.Tensor:
+    image = open_source_image(path, cache_dir, cache_size)
+    if pre_transform is not None:
+        image = pre_transform(image)
+    if augment:
+        image = augment_image(image)
+    image = ImageOps.pad(
+        image,
+        (image_size, image_size),
+        method=Image.Resampling.BILINEAR,
+        color=(127, 127, 127),
+        centering=(0.5, 0.5),
+    )
+    arr = np.asarray(image, dtype=np.float32) / 255.0
+
+    if normalize == "imagenet":
+        arr = (arr - IMAGENET_MEAN) / IMAGENET_STD
+    else:
+        arr = (arr - 0.5) / 0.5
     arr = np.transpose(arr, (2, 0, 1))
     return torch.from_numpy(arr.copy())
+
+
+def random_region(width: int, height: int) -> tuple[int, int, int, int]:
+    rw = random.randint(max(8, int(width * 0.10)), max(9, int(width * 0.45)))
+    rh = random.randint(max(8, int(height * 0.10)), max(9, int(height * 0.45)))
+    x = random.randint(0, width - rw)
+    y = random.randint(0, height - rh)
+    return x, y, rw, rh
+
+
+def soft_paste(base: Image.Image, region: Image.Image, x: int, y: int) -> Image.Image:
+    """Paste with a feathered mask so the boundary is a soft, realistic blend."""
+    mask = Image.new("L", region.size, 255)
+    feather = random.uniform(0.0, 6.0)
+    border = max(2, int(feather * 2))
+    border = min(border, (region.width - 1) // 2, (region.height - 1) // 2)
+    if feather > 0.3 and border >= 1:
+        inner = Image.new("L", (region.width - border * 2, region.height - border * 2), 255)
+        mask = Image.new("L", region.size, 0)
+        mask.paste(inner, (border, border))
+        mask = mask.filter(ImageFilter.GaussianBlur(feather))
+    out = base.copy()
+    out.paste(region, (x, y), mask)
+    return out
+
+
+def make_pseudo_attack(image: Image.Image) -> Image.Image:
+    """Synthesize a manipulation from a genuine image.
+
+    The point is not to imitate any specific forgery tool but to create local
+    statistical inconsistency, so the classifier learns a tool-invariant cue.
+    """
+    width, height = image.size
+    kind = random.choice(["copy_move", "self_splice", "recompress", "blur_noise"])
+    x, y, rw, rh = random_region(width, height)
+    region = image.crop((x, y, x + rw, y + rh))
+
+    if kind == "copy_move":
+        tx = random.randint(0, width - rw)
+        ty = random.randint(0, height - rh)
+        return soft_paste(image, region, tx, ty)
+
+    if kind == "self_splice":
+        donor = region.transpose(
+            random.choice(
+                [Image.Transpose.FLIP_LEFT_RIGHT, Image.Transpose.ROTATE_180]
+            )
+        )
+        donor = ImageEnhance.Color(donor).enhance(random.uniform(0.7, 1.3))
+        donor = ImageEnhance.Brightness(donor).enhance(random.uniform(0.85, 1.15))
+        return soft_paste(image, donor, x, y)
+
+    if kind == "recompress":
+        buffer = io.BytesIO()
+        region.save(buffer, format="JPEG", quality=random.randint(30, 75))
+        buffer.seek(0)
+        with Image.open(buffer) as reloaded:
+            donor = reloaded.convert("RGB")
+        return soft_paste(image, donor, x, y)
+
+    donor = region.filter(ImageFilter.GaussianBlur(random.uniform(0.6, 2.0)))
+    noise = np.random.default_rng().normal(0, random.uniform(2, 8), (rh, rw, 3))
+    arr = np.clip(np.asarray(donor, dtype=np.float32) + noise, 0, 255)
+    donor = Image.fromarray(arr.astype(np.uint8))
+    return soft_paste(image, donor, x, y)
+
+
+def patch_boxes(width: int, height: int, size: int) -> list[tuple[int, int]]:
+    xs = [0, max(0, width - size)]
+    ys = [0, max(0, height - size)]
+    boxes = [(x, y) for x in xs for y in ys]
+    boxes.append((max(0, (width - size) // 2), max(0, (height - size) // 2)))
+    return boxes
+
+
+def normalize_array(image: Image.Image, normalize: str) -> torch.Tensor:
+    arr = np.asarray(image, dtype=np.float32) / 255.0
+    if normalize == "imagenet":
+        arr = (arr - IMAGENET_MEAN) / IMAGENET_STD
+    else:
+        arr = (arr - 0.5) / 0.5
+    arr = np.transpose(arr, (2, 0, 1))
+    return torch.from_numpy(arr.copy())
+
+
+def load_patch_tensor(
+    path: Path,
+    size: int,
+    view: str,
+    view_idx: int,
+    augment: bool,
+    normalize: str,
+    pre_transform: Any | None = None,
+) -> torch.Tensor:
+    with Image.open(path) as image:
+        image = ImageOps.exif_transpose(image).convert("RGB")
+        if image.width < size or image.height < size:
+            image = ImageOps.pad(
+                image,
+                (max(size, image.width), max(size, image.height)),
+                method=Image.Resampling.BILINEAR,
+                color=(127, 127, 127),
+            )
+        if view == "patch_random":
+            x = random.randint(0, image.width - size)
+            y = random.randint(0, image.height - size)
+        else:
+            x, y = patch_boxes(image.width, image.height, size)[view_idx]
+        patch = image.crop((x, y, x + size, y + size))
+
+    if pre_transform is not None:
+        patch = pre_transform(patch)
+    # Photometric-only augmentation: geometric transforms would resample the
+    # native-resolution texture the patch view exists to preserve.
+    if augment:
+        if random.random() < 0.8:
+            patch = ImageEnhance.Brightness(patch).enhance(random.uniform(0.85, 1.15))
+        if random.random() < 0.8:
+            patch = ImageEnhance.Contrast(patch).enhance(random.uniform(0.85, 1.2))
+        if random.random() < 0.4:
+            patch = ImageEnhance.Color(patch).enhance(random.uniform(0.85, 1.1))
+    return normalize_array(patch, normalize)
 
 
 def augment_image(image: Image.Image) -> Image.Image:
@@ -325,11 +627,59 @@ class EfficientDocumentNet(nn.Module):
         return self.classifier(self.features(x))
 
 
-def build_model(model_name: str, channels: int) -> nn.Module:
+def replace_module(root: nn.Module, path: str, module: nn.Module) -> None:
+    parts = path.split(".")
+    parent = root
+    for part in parts[:-1]:
+        parent = getattr(parent, part)
+    setattr(parent, parts[-1], module)
+
+
+def build_model(model_name: str, channels: int, pretrained: bool = False) -> nn.Module:
     if model_name == "small_cnn":
         return SmallCnn(channels)
     if model_name == "efficient_document":
         return EfficientDocumentNet(channels)
+    if model_name == "torchvision_efficientnet_b0":
+        try:
+            import torchvision
+        except ImportError as exc:
+            raise SystemExit(
+                "torchvision_efficientnet_b0 requires the isolated .venv-tv environment"
+            ) from exc
+        weights = (
+            torchvision.models.EfficientNet_B0_Weights.DEFAULT
+            if pretrained
+            else None
+        )
+        model = torchvision.models.efficientnet_b0(weights=weights)
+        in_features = model.classifier[1].in_features
+        model.classifier[1] = nn.Linear(in_features, 2)
+        return model
+    if model_name == "torchvision_convnext_tiny":
+        try:
+            import torchvision
+        except ImportError as exc:
+            raise SystemExit(
+                "torchvision_convnext_tiny requires the isolated .venv-tv environment"
+            ) from exc
+        weights = (
+            torchvision.models.ConvNeXt_Tiny_Weights.DEFAULT
+            if pretrained
+            else None
+        )
+        model = torchvision.models.convnext_tiny(weights=weights)
+        in_features = model.classifier[2].in_features
+        model.classifier[2] = nn.Linear(in_features, 2)
+        return model
+    if model_name == "timm_tf_efficientnet_b0":
+        try:
+            import timm
+        except ImportError as exc:
+            raise SystemExit(
+                "timm_tf_efficientnet_b0 requires the isolated .venv-tv environment"
+            ) from exc
+        return timm.create_model("tf_efficientnet_b0", pretrained=pretrained, num_classes=2)
     raise ValueError(f"Unknown model: {model_name}")
 
 
@@ -359,10 +709,73 @@ def split_rows(
     return list(train_rows), list(val_rows)
 
 
-def class_weights(rows: list[dict[str, str]], device: torch.device) -> torch.Tensor:
+def split_holdout_type(
+    rows: list[dict[str, str]], holdout_type: str
+) -> tuple[list[dict[str, str]], list[dict[str, str]]]:
+    train_rows = [row for row in rows if row.get("type") != holdout_type]
+    val_rows = [row for row in rows if row.get("type") == holdout_type]
+    if not train_rows:
+        raise SystemExit(f"No training rows remain after holding out {holdout_type!r}")
+    if not val_rows:
+        available = ", ".join(sorted({row.get("type", "") for row in rows}))
+        raise SystemExit(f"No validation rows for {holdout_type!r}. Available: {available}")
+    return train_rows, val_rows
+
+
+def freuid_score(
+    y_true: np.ndarray,
+    y_score: np.ndarray,
+    bpcer_target: float = 0.01,
+) -> dict[str, float]:
+    y_true = y_true.astype(np.int64)
+    y_score = y_score.astype(np.float64)
+    n_pos = int((y_true == 1).sum())
+    n_neg = int((y_true == 0).sum())
+    if n_pos == 0 or n_neg == 0:
+        return {
+            "freuid": 1.0,
+            "audet": 1.0,
+            "apcer_at_1bpcer": 1.0,
+        }
+
+    order = np.argsort(-y_score, kind="mergesort")
+    score_sorted = y_score[order]
+    true_sorted = y_true[order]
+    tp_cum = np.cumsum(true_sorted == 1)
+    fp_cum = np.cumsum(true_sorted == 0)
+    distinct = np.r_[np.diff(score_sorted) != 0, True]
+    bpcer = fp_cum[distinct] / n_neg
+    apcer = 1.0 - tp_cum[distinct] / n_pos
+    bpcer = np.concatenate(([0.0], bpcer))
+    apcer = np.concatenate(([1.0], apcer))
+
+    audet = float(np.trapz(apcer, bpcer))
+    feasible = bpcer <= bpcer_target + 1e-12
+    apcer_at_target = float(apcer[int(np.flatnonzero(feasible).max())])
+    g_audet = 1.0 - audet
+    g_apcer = 1.0 - apcer_at_target
+    denom = g_audet + g_apcer
+    combined = 1.0 if denom <= 0.0 else 1.0 - 2.0 * g_audet * g_apcer / denom
+    return {
+        "freuid": float(combined),
+        "audet": audet,
+        "apcer_at_1bpcer": apcer_at_target,
+    }
+
+
+def class_weights(
+    rows: list[dict[str, str]],
+    device: torch.device,
+    pseudo_prob: float = 0.0,
+) -> torch.Tensor:
     counts = Counter(int(row["label"]) for row in rows)
-    total = sum(counts.values())
-    weights = [total / max(1, 2 * counts.get(label, 0)) for label in (0, 1)]
+    # Pseudo-attacks flip a fraction of genuine rows to label 1 at load time.
+    expected = {
+        0: counts.get(0, 0) * (1.0 - pseudo_prob),
+        1: counts.get(1, 0) + counts.get(0, 0) * pseudo_prob,
+    }
+    total = sum(expected.values())
+    weights = [total / max(1.0, 2.0 * expected[label]) for label in (0, 1)]
     return torch.tensor(weights, dtype=torch.float32, device=device)
 
 
@@ -443,12 +856,24 @@ def evaluate(
     model.eval()
     total_loss = 0.0
     total_rows = 0
-    all_labels: list[np.ndarray] = []
-    all_probs: list[np.ndarray] = []
 
-    for images, labels in loader:
+    dataset = loader.dataset
+    multi_view = getattr(dataset, "n_views", 1) > 1
+    if multi_view:
+        row_labels = torch.tensor(
+            [int(row["label"]) for row in dataset.rows], dtype=torch.long
+        )
+        prob_sums = np.zeros(len(dataset.rows))
+        prob_counts = np.zeros(len(dataset.rows))
+    else:
+        all_labels: list[np.ndarray] = []
+        all_probs: list[np.ndarray] = []
+
+    for images, targets in loader:
         images = images.to(device, non_blocking=True)
-        labels = labels.to(device, non_blocking=True)
+        labels = (row_labels[targets] if multi_view else targets).to(
+            device, non_blocking=True
+        )
         with autocast_enabled(device, amp):
             logits = model(images)
             loss = criterion(logits, labels)
@@ -457,11 +882,21 @@ def evaluate(
         batch_rows = labels.size(0)
         total_loss += float(loss.detach().cpu()) * batch_rows
         total_rows += batch_rows
-        all_labels.append(labels.detach().cpu().numpy())
-        all_probs.append(probs.detach().cpu().numpy())
+        if multi_view:
+            batch_probs = probs.detach().cpu().numpy()
+            batch_rows_idx = targets.numpy()
+            np.add.at(prob_sums, batch_rows_idx, batch_probs)
+            np.add.at(prob_counts, batch_rows_idx, 1)
+        else:
+            all_labels.append(labels.detach().cpu().numpy())
+            all_probs.append(probs.detach().cpu().numpy())
 
-    y_true = np.concatenate(all_labels)
-    prob_1 = np.concatenate(all_probs)
+    if multi_view:
+        y_true = row_labels.numpy()
+        prob_1 = prob_sums / np.maximum(prob_counts, 1)
+    else:
+        y_true = np.concatenate(all_labels)
+        prob_1 = np.concatenate(all_probs)
     y_pred = (prob_1 >= 0.5).astype(np.int64)
     return total_loss / max(1, total_rows), y_true, prob_1, y_pred
 
@@ -496,7 +931,12 @@ def train_command(args: argparse.Namespace) -> None:
     rows = read_csv(args.data_dir / "train_labels.csv")
     if args.limit is not None:
         rows = rows[: args.limit]
-    train_rows, val_rows = split_rows(rows, args.val_size, args.seed)
+    if args.holdout_type:
+        train_rows, val_rows = split_holdout_type(rows, args.holdout_type)
+        split_strategy = "holdout_type"
+    else:
+        train_rows, val_rows = split_rows(rows, args.val_size, args.seed)
+        split_strategy = "random_stratified"
 
     config = {
         "data_dir": str(args.data_dir),
@@ -506,13 +946,23 @@ def train_command(args: argparse.Namespace) -> None:
         "epochs": args.epochs,
         "limit": args.limit,
         "val_size": args.val_size,
+        "split_strategy": split_strategy,
+        "holdout_type": args.holdout_type,
         "seed": args.seed,
         "lr": args.lr,
         "weight_decay": args.weight_decay,
         "channels": args.channels,
         "model": args.model,
+        "pretrained": args.pretrained,
         "label_smoothing": args.label_smoothing,
         "augment": args.augment,
+        "select_metric": args.select_metric,
+        "normalize": args.normalize,
+        "view": args.view,
+        "pseudo_attacks": args.pseudo_attacks,
+        "pseudo_prob": args.pseudo_prob,
+        "cache_dir": str(args.cache_dir) if args.cache_dir else None,
+        "cache_size": args.cache_size,
         "amp": amp,
         "device": str(device),
         "torch": torch.__version__,
@@ -529,9 +979,28 @@ def train_command(args: argparse.Namespace) -> None:
         logger.warning("CUDA is not available; training will run on CPU")
 
     train_dataset = FreuidDataset(
-        train_rows, args.data_dir, args.image_size, True, augment=args.augment
+        train_rows,
+        args.data_dir,
+        args.image_size,
+        True,
+        augment=args.augment,
+        normalize=args.normalize,
+        cache_dir=args.cache_dir,
+        cache_size=args.cache_size,
+        view="patch_random" if args.view == "patch" else "global",
+        pseudo_attacks=args.pseudo_attacks,
+        pseudo_prob=args.pseudo_prob,
     )
-    val_dataset = FreuidDataset(val_rows, args.data_dir, args.image_size, True)
+    val_dataset = FreuidDataset(
+        val_rows,
+        args.data_dir,
+        args.image_size,
+        True,
+        normalize=args.normalize,
+        cache_dir=args.cache_dir,
+        cache_size=args.cache_size,
+        view="patch_grid" if args.view == "patch" else "global",
+    )
     train_loader = make_loader(
         train_dataset, args.batch_size, args.workers, True, args.seed, device
     )
@@ -539,9 +1008,13 @@ def train_command(args: argparse.Namespace) -> None:
         val_dataset, args.batch_size, args.workers, False, args.seed, device
     )
 
-    model = build_model(args.model, args.channels).to(device)
+    model = build_model(args.model, args.channels, args.pretrained).to(device)
     criterion = nn.CrossEntropyLoss(
-        weight=class_weights(train_rows, device),
+        weight=class_weights(
+            train_rows,
+            device,
+            pseudo_prob=args.pseudo_prob if args.pseudo_attacks else 0.0,
+        ),
         label_smoothing=args.label_smoothing,
     )
     optimizer = torch.optim.AdamW(
@@ -550,7 +1023,7 @@ def train_command(args: argparse.Namespace) -> None:
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=args.epochs)
     scaler = make_grad_scaler(amp)
 
-    best_f1 = -1.0
+    best_value = float("inf") if args.select_metric == "freuid" else -1.0
     best_metrics: dict[str, Any] = {}
     started = time.time()
     for epoch in range(1, args.epochs + 1):
@@ -559,6 +1032,7 @@ def train_command(args: argparse.Namespace) -> None:
             model, train_loader, criterion, optimizer, scaler, device, amp
         )
         val_loss, y_true, prob_1, y_pred = evaluate(model, val_loader, criterion, device, amp)
+        freuid_metrics = freuid_score(y_true, prob_1)
         metrics: dict[str, Any] = {
             "epoch": epoch,
             "epochs": args.epochs,
@@ -569,18 +1043,22 @@ def train_command(args: argparse.Namespace) -> None:
             "f1": float(f1_score(y_true, y_pred, zero_division=0)),
             "precision": float(precision_score(y_true, y_pred, zero_division=0)),
             "recall": float(recall_score(y_true, y_pred, zero_division=0)),
+            **freuid_metrics,
             "elapsed_seconds": time.time() - started,
             "epoch_seconds": time.time() - epoch_started,
             "per_type": per_group_accuracy(val_rows, y_true, y_pred, "type"),
             "per_is_digital": per_group_accuracy(val_rows, y_true, y_pred, "is_digital"),
         }
         logger.info(
-            "epoch=%s train_loss=%.5f val_loss=%.5f accuracy=%.4f f1=%.4f",
+            "epoch=%s train_loss=%.5f val_loss=%.5f accuracy=%.4f f1=%.4f freuid=%.5f audet=%.5f apcer@1bpcer=%.5f",
             epoch,
             train_loss,
             val_loss,
             metrics["accuracy"],
             metrics["f1"],
+            metrics["freuid"],
+            metrics["audet"],
+            metrics["apcer_at_1bpcer"],
         )
 
         write_json(args.out_dir / "metrics.json", metrics)
@@ -600,8 +1078,14 @@ def train_command(args: argparse.Namespace) -> None:
             ["id", "label", "prob_1", "pred_label", "type", "is_digital"],
         )
         save_checkpoint(args.out_dir / "last.pt", model, optimizer, config, metrics, epoch)
-        if metrics["f1"] > best_f1:
-            best_f1 = float(metrics["f1"])
+        metric_value = float(metrics["freuid"] if args.select_metric == "freuid" else metrics["f1"])
+        is_best = (
+            metric_value < best_value
+            if args.select_metric == "freuid"
+            else metric_value > best_value
+        )
+        if is_best:
+            best_value = metric_value
             best_metrics = metrics
             save_checkpoint(args.out_dir / "best.pt", model, optimizer, config, metrics, epoch)
         scheduler.step()
@@ -616,7 +1100,7 @@ def load_model(checkpoint_path: Path, device: torch.device) -> tuple[nn.Module, 
         checkpoint = torch.load(checkpoint_path, map_location=device)
     config = checkpoint["config"]
     model_name = str(config.get("model", "small_cnn"))
-    model = build_model(model_name, int(config["channels"])).to(device)
+    model = build_model(model_name, int(config["channels"]), False).to(device)
     model.load_state_dict(checkpoint["model_state"])
     model.eval()
     return model, config
@@ -639,17 +1123,30 @@ def predict_command(args: argparse.Namespace) -> None:
         image_size,
         False,
         resolved_paths={image_id: path for image_id, path in images.items()},
+        normalize=str(config.get("normalize", "simple")),
+        cache_dir=args.cache_dir,
+        cache_size=args.cache_size,
+        view="patch_grid" if config.get("view") == "patch" else "global",
     )
     loader = make_loader(dataset, args.batch_size, args.workers, False, 42, device)
 
-    probabilities: dict[str, float] = {}
+    prob_sums: dict[str, float] = {}
+    prob_counts: dict[str, int] = {}
     for batch in loader:
-        image_batch, ids = batch
+        image_batch, targets = batch
         image_batch = image_batch.to(device, non_blocking=True)
         logits = model(image_batch)
         probs = torch.softmax(logits.float(), dim=1)[:, 1].detach().cpu().numpy()
+        if dataset.n_views > 1:
+            ids = [public_rows[int(row_idx)]["id"] for row_idx in targets]
+        else:
+            ids = [str(image_id) for image_id in targets]
         for image_id, prob in zip(ids, probs, strict=True):
-            probabilities[str(image_id)] = float(prob)
+            prob_sums[image_id] = prob_sums.get(image_id, 0.0) + float(prob)
+            prob_counts[image_id] = prob_counts.get(image_id, 0) + 1
+    probabilities = {
+        image_id: prob_sums[image_id] / prob_counts[image_id] for image_id in prob_sums
+    }
 
     submission_rows: list[dict[str, object]] = []
     dummy_count = 0
@@ -660,7 +1157,7 @@ def predict_command(args: argparse.Namespace) -> None:
             label = args.dummy_label
             dummy_count += 1
         else:
-            label = "1" if prob >= 0.5 else "0"
+            label = f"{prob:.8f}" if args.score_output else ("1" if prob >= 0.5 else "0")
         submission_rows.append({"id": image_id, "label": label})
 
     predictions_out = args.predictions_out

@@ -201,3 +201,61 @@ Pull Jetson artifacts back to another machine with:
 ```bash
 scripts/jetson_connect.sh sync-results
 ```
+
+For leaderboard-like validation, use document-type holdouts and the official
+FREUID metric instead of random F1:
+
+```bash
+cd /home/luke/FREUID
+source .venv/bin/activate
+bash scripts/run_holdout_types_jetson.sh
+```
+
+## Experimental Jetson TorchVision stack
+
+The main `.venv` intentionally avoids `torchvision` to keep NVIDIA CUDA Torch
+stable. For pretrained-model experiments, build a separate environment:
+
+```bash
+cd /home/luke/FREUID
+bash scripts/setup_jetson_torchvision.sh
+source .venv-tv/bin/activate
+```
+
+This installs NVIDIA's Jetson CUDA Torch wheel and builds torchvision from
+source against it, then installs `timm` for model experiments. It does not
+modify the working `.venv`.
+
+Run pretrained document-type holdout experiments with:
+
+```bash
+source .venv-tv/bin/activate
+EPOCHS=4 MODEL=torchvision_efficientnet_b0 bash scripts/run_pretrained_holdout_jetson.sh
+```
+
+Other supported pretrained model names in `scripts/train_torch_classifier.py`
+include `torchvision_convnext_tiny` and `timm_tf_efficientnet_b0`.
+
+## Full-data follow-up run and ensembling
+
+`scripts/train_torch_classifier.py` supports `--normalize imagenet` (use with
+pretrained weights) and `--cache-dir <dir>` (lazily builds a lossless PNG cache
+of images resized to `--cache-size`, default 256px, which removes most of the
+per-epoch JPEG decode cost).
+
+Queue a full-data pretrained run that starts automatically once the current
+training process exits, then writes a submission and an ensemble with the
+latest `pretrained_holdout_*` models:
+
+```bash
+source .venv-tv/bin/activate
+nohup bash scripts/run_full_after_holdout_jetson.sh > /dev/null 2>&1 &
+```
+
+Knobs via env vars: `EPOCHS` (default 8), `MODEL`, `BATCH_SIZE`, `LR`,
+`CACHE_DIR`, `HOLDOUT_ROOT`. Average arbitrary prediction files with:
+
+```bash
+python scripts/ensemble_predictions.py runs/*/public_test_predictions.csv \
+  --out submissions/ensemble.csv
+```
